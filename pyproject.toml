@@ -37,6 +37,10 @@ codesage = "codesage.cli.main:app"
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+[tool.hatch.build.targets.sdist.force-include]
+# Include the generated UI files in the source archive, including files ignored by Git.
+"src/codesage/server/static" = "src/codesage/server/static"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/codesage"]
 
