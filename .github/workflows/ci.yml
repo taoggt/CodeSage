@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.13"]
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install CodeSage and test dependencies
+        run: python -m pip install -e ".[dev,java,web]"
+
+      - name: Check Python style
+        run: ruff check src tests
+
+      - name: Run tests
+        run: python -m pytest
+
+      - name: Run deterministic evaluation
+        run: codesage eval --mock
+
+  build:
+    name: Build UI and Python package
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Build frontend into Python package
+        run: python scripts/build_ui.py --skip-install
+
+      - name: Build wheel
+        run: |
+          python -m pip install build
+          python -m build
+
+      - name: Check wheel includes the GUI
+        run: >-
+          python -c "import glob, zipfile; wheel = zipfile.ZipFile(glob.glob('dist/*.whl')[0]);
+          assert any(name.endswith('codesage/server/static/index.html') for name in wheel.namelist()),
+          'GUI index.html is missing from the wheel'"

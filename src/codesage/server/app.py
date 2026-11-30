@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -48,6 +49,9 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        # JobManager 在 create_app() 里就构造好了，那时 uvicorn 还没建 loop；
+        # lifespan 是唯一保证运行在 loop 线程上的时机，在这里注入一次。
+        app.state.jobs.bind_loop(asyncio.get_running_loop())
         yield
         app.state.jobs.shutdown()
 

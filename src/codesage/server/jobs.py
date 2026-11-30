@@ -9,6 +9,14 @@
 - 长任务（LLM 最长 120s）跑在 ThreadPoolExecutor，绝不占用事件循环；
 - 事件先入 deque（序列号单调递增，兼作 SSE 的 id），再扇出到每个订阅者的 asyncio.Queue；
 - 线程 → 事件循环用 loop.call_soon_threadsafe，慢客户端丢最旧事件，不反压任务线程。
+
+事件循环的绑定：
+- JobManager 在 create_app() 里构造，那时 uvicorn 还没建 loop，所以不能走构造函数；
+- 唯一正确的时机是 lifespan 启动（那里必然运行在 loop 线程上），由 app.py 调
+  bind_loop() 注入一次；
+- 绝不在这里用 asyncio.get_running_loop() 现场探测：发布事件的线程是工作线程，
+  那里永远没有 running loop，探测只会静默退化成"直接 put_nowait"，
+  事件要等 15s 心跳定时器到点才被投递（原因见 _put 的注释）。
 """
 
 from __future__ import annotations
@@ -76,7 +84,6 @@ class Job:
     error: dict | None = None
     counters: dict = field(default_factory=dict)
     lock: threading.RLock = field(default_factory=threading.RLock)
-    loop: asyncio.AbstractEventLoop | None = None
 
     @property
     def terminal(self) -> bool:
@@ -104,6 +111,7 @@ class JobManager:
         self._settings = settings
         self._jobs: dict[str, Job] = {}
         self._lock = threading.RLock()
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._review_pool = ThreadPoolExecutor(
             max_workers=max(1, settings.server.max_review_jobs),
             thread_name_prefix="cs-review",
@@ -112,6 +120,17 @@ class JobManager:
             max_workers=max(1, settings.server.max_eval_jobs),
             thread_name_prefix="cs-eval",
         )
+
+    # ------------------------------------------------------------ 生命周期
+
+    def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        """绑定事件循环，只能由 lifespan 在 loop 线程上调用一次。
+
+        为什么不在 _create_job 里现场探测：创建任务通常发生在工作线程
+        （同步路由 / 后台提交），那里没有 running loop，探测必然失败，
+        退化成"直接 put_nowait"，唤醒信号穿不过线程边界。
+        """
+        self._loop = loop
 
     # ------------------------------------------------------------ 提交
 
@@ -150,10 +169,6 @@ class JobManager:
             workspace=workspace,
             events=deque(maxlen=self._settings.server.event_buffer),
         )
-        try:
-            job.loop = asyncio.get_running_loop()
-        except RuntimeError:
-            job.loop = None  # 同步测试环境
         with self._lock:
             self._jobs[job.id] = job
             self._reap_locked()
@@ -272,7 +287,7 @@ class JobManager:
             queues = list(job.subscribers)
             job.subscribers.clear()
         for queue in queues:
-            self._put(queue, sentinel, job.loop)
+            self._put(queue, sentinel)
 
     # ------------------------------------------------------------ 事件总线
 
@@ -289,7 +304,7 @@ class JobManager:
             queues = list(job.subscribers)
 
         for queue in queues:
-            self._put(queue, item, job.loop)
+            self._put(queue, item)
 
     def _apply_event(self, job: Job, event: str, payload: dict) -> None:
         phase = payload.get("name") if event == "phase" else _PHASE_BY_EVENT.get(event)
@@ -318,12 +333,21 @@ class JobManager:
             job.counters["score"] = payload.get("score")
             job.counters["findings"] = payload.get("findings")
 
-    def _put(
-        self,
-        queue: asyncio.Queue,
-        item: Any,
-        loop: asyncio.AbstractEventLoop | None = None,
-    ) -> None:
+    def _put(self, queue: asyncio.Queue, item: Any) -> None:
+        """把一条事件投递到订阅者队列。
+
+        唯一安全的做法是把 push 交给 loop 线程执行，而不是在这里直接
+        queue.put_nowait()：
+
+        - asyncio.Queue 不是线程安全的，put_nowait 会动 _getters 里的 Future；
+        - 更关键的是唤醒。Future.set_result 内部走的是 loop.call_soon，
+          从工作线程调用时它只往 _ready 塞回调、**不写 self-pipe**，
+          于是阻塞在 selector.select() 的 loop 察觉不到新回调，只能等下一个
+          定时器（SSE 心跳 15s）才醒 —— 表现就是事件攒着不吐、一卡一顿。
+        call_soon_threadsafe 除了入 _ready 还会往 self-pipe 写一个字节，
+        select() 立刻返回，下一轮就执行 push，延迟降到微秒级。
+        """
+
         def push() -> None:
             try:
                 queue.put_nowait(item)
@@ -335,16 +359,20 @@ class JobManager:
                 except (asyncio.QueueEmpty, asyncio.QueueFull):
                     pass
 
-        if loop is not None and loop.is_running():
-            try:
-                loop.call_soon_threadsafe(push)
-                return
-            except RuntimeError:  # 事件循环已关闭（进程退出中）
-                return
+        loop = self._loop
+        if loop is None:
+            # 这是装配错误（没走 lifespan），不是运行时状况：宁可让任务失败并
+            # 暴露出来，也不要静默走那条"等 15s 心跳"的降级路径。
+            raise RuntimeError(
+                "JobManager 未绑定事件循环：请在 lifespan 启动时调用 "
+                "bind_loop(asyncio.get_running_loop())"
+            )
+        if loop.is_closed():
+            return  # 进程正在退出，不会有人再收到事件
         try:
-            queue.put_nowait(item)
-        except asyncio.QueueFull:
-            pass
+            loop.call_soon_threadsafe(push)
+        except RuntimeError:  # 检查与投递之间 loop 被关闭（退出中的竞态）
+            return
 
     # ------------------------------------------------------------ 查询 / 控制
 
